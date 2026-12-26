@@ -10,6 +10,13 @@
 
 #include <float.h>
 
+#if defined(__SSE__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+    #include <xmmintrin.h>
+    #define SL_HAS_SSE 1
+#else
+    #define SL_HAS_SSE 0
+#endif
+
 using namespace SL;
 
 using std::vector;
@@ -510,22 +517,103 @@ Bounds1 SL::ExactBounds(const Spline1& spline)
     return bounds;
 }
 
+namespace
+{
+    inline void Split1Fast(const Spline1& spline, Spline1* spline0, Spline1* spline1)
+    {
+        float q0 = (spline.x + spline.y) * 0.5f;
+        float q1 = (spline.y + spline.z) * 0.5f;
+        float q2 = (spline.z + spline.w) * 0.5f;
+
+        float r0 = (q0 + q1) * 0.5f;
+        float r1 = (q1 + q2) * 0.5f;
+
+        float s0 = (r0 + r1) * 0.5f;
+
+        float sx = spline.x;
+        float sw = spline.w;
+
+        *spline0 = Spline1(sx, q0, r0, s0);
+        *spline1 = Spline1(s0, r1, q2, sw);
+    }
+
+    inline float LengthEstimateFast(const Spline2& s, float* error)
+    {
+#if SL_HAS_SSE
+        __m128 vx = _mm_loadu_ps(&s.xb.x);
+        __m128 vy = _mm_loadu_ps(&s.yb.x);
+
+        __m128 dx = _mm_sub_ps(_mm_shuffle_ps(vx, vx, _MM_SHUFFLE(2, 1, 0, 0)),
+                               _mm_shuffle_ps(vx, vx, _MM_SHUFFLE(3, 2, 1, 3)));
+        __m128 dy = _mm_sub_ps(_mm_shuffle_ps(vy, vy, _MM_SHUFFLE(2, 1, 0, 0)),
+                               _mm_shuffle_ps(vy, vy, _MM_SHUFFLE(3, 2, 1, 3)));
+
+        __m128 d2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
+        __m128 len = _mm_sqrt_ps(d2);
+
+        alignas(16) float l[4];
+        _mm_store_ps(l, len);
+
+        float minLength = l[0] * 0.5f;
+        float maxLength = (l[1] + l[2] + l[3]) * 0.5f;
+#else
+        // Our convex hull is p0, p1, p2, p3, so p0_p3 is our minimum possible length, and p0_p1 + p1_p2 + p2_p3 our maximum.
+        float d03 = sqr(s.xb.x - s.xb.w) + sqr(s.yb.x - s.yb.w);
+
+        float d01 = sqr(s.xb.x - s.xb.y) + sqr(s.yb.x - s.yb.y);
+        float d12 = sqr(s.xb.y - s.xb.z) + sqr(s.yb.y - s.yb.z);
+        float d23 = sqr(s.xb.z - s.xb.w) + sqr(s.yb.z - s.yb.w);
+
+        float minLength = sqrtf(d03) * 0.5f;
+        float maxLength = (sqrtf(d01) + sqrtf(d12) + sqrtf(d23)) * 0.5f;
+#endif
+
+        *error = maxLength - minLength;
+        return minLength + maxLength;
+    }
+
+    inline float LengthEstimateFast(const Spline3& s, float* error)
+    {
+#if SL_HAS_SSE
+        __m128 vx = _mm_loadu_ps(&s.xb.x);
+        __m128 vy = _mm_loadu_ps(&s.yb.x);
+        __m128 vz = _mm_loadu_ps(&s.zb.x);
+
+        __m128 dx = _mm_sub_ps(_mm_shuffle_ps(vx, vx, _MM_SHUFFLE(2, 1, 0, 0)),
+                               _mm_shuffle_ps(vx, vx, _MM_SHUFFLE(3, 2, 1, 3)));
+        __m128 dy = _mm_sub_ps(_mm_shuffle_ps(vy, vy, _MM_SHUFFLE(2, 1, 0, 0)),
+                               _mm_shuffle_ps(vy, vy, _MM_SHUFFLE(3, 2, 1, 3)));
+        __m128 dz = _mm_sub_ps(_mm_shuffle_ps(vz, vz, _MM_SHUFFLE(2, 1, 0, 0)),
+                               _mm_shuffle_ps(vz, vz, _MM_SHUFFLE(3, 2, 1, 3)));
+
+        __m128 d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)), _mm_mul_ps(dz, dz));
+        __m128 len = _mm_sqrt_ps(d2);
+
+        alignas(16) float l[4];
+        _mm_store_ps(l, len);
+
+        float minLength = l[0] * 0.5f;
+        float maxLength = (l[1] + l[2] + l[3]) * 0.5f;
+#else
+        // Our convex hull is p0, p1, p2, p3, so p0_p3 is our minimum possible length, and p0_p1 + p1_p2 + p2_p3 our maximum.
+        float d03 = sqr(s.xb.x - s.xb.w) + sqr(s.yb.x - s.yb.w) + sqr(s.zb.x - s.zb.w);
+
+        float d01 = sqr(s.xb.x - s.xb.y) + sqr(s.yb.x - s.yb.y) + sqr(s.zb.x - s.zb.y);
+        float d12 = sqr(s.xb.y - s.xb.z) + sqr(s.yb.y - s.yb.z) + sqr(s.zb.y - s.zb.z);
+        float d23 = sqr(s.xb.z - s.xb.w) + sqr(s.yb.z - s.yb.w) + sqr(s.zb.z - s.zb.w);
+
+        float minLength = sqrtf(d03) * 0.5f;
+        float maxLength = (sqrtf(d01) + sqrtf(d12) + sqrtf(d23)) * 0.5f;
+#endif
+
+        *error = maxLength - minLength;
+        return minLength + maxLength;
+    }
+}
+
 void SL::Split(const Spline1& spline, Spline1* spline0, Spline1* spline1)
 {
-    float q0 = (spline.x + spline.y) * 0.5f;
-    float q1 = (spline.y + spline.z) * 0.5f;
-    float q2 = (spline.z + spline.w) * 0.5f;
-
-    float r0 = (q0 + q1) * 0.5f;
-    float r1 = (q1 + q2) * 0.5f;
-
-    float s0 = (r0 + r1) * 0.5f;
-
-    float sx = spline.x;
-    float sw = spline.w;
-
-    *spline0 = Spline1(sx, q0, r0, s0);
-    *spline1 = Spline1(s0, r1, q2, sw);
+    Split1Fast(spline, spline0, spline1);
 }
 
 void SL::Split(const Spline1& spline, float t, Spline1* spline0, Spline1* spline1)
@@ -929,34 +1017,21 @@ Mat2f SL::FrameX(const Spline2& spline, float t)
 
 float SL::LengthEstimate(const Spline2& s, float* error)
 {
-    // Our convex hull is p0, p1, p2, p3, so p0_p3 is our minimum possible length, and p0_p1 + p1_p2 + p2_p3 our maximum.
-    float d03 = sqr(s.xb.x - s.xb.w) + sqr(s.yb.x - s.yb.w);
-
-    float d01 = sqr(s.xb.x - s.xb.y) + sqr(s.yb.x - s.yb.y);
-    float d12 = sqr(s.xb.y - s.xb.z) + sqr(s.yb.y - s.yb.z);
-    float d23 = sqr(s.xb.z - s.xb.w) + sqr(s.yb.z - s.yb.w);
-
-    float minLength = sqrtf(d03);
-    float maxLength = sqrtf(d01) + sqrtf(d12) + sqrtf(d23);
-
-    minLength *= 0.5f;
-    maxLength *= 0.5f;
-
-    *error = maxLength - minLength;
-    return minLength + maxLength;
+    return LengthEstimateFast(s, error);
 }
 
 float SL::Length(const Spline2& s, float maxError)
 {
     float error;
-    float length = LengthEstimate(s, &error);
+    float length = LengthEstimateFast(s, &error);
 
     if (error > maxError)
     {
         Spline2 s0;
         Spline2 s1;
 
-        Split(s, &s0, &s1);
+        Split1Fast(s.xb, &s0.xb, &s1.xb);
+        Split1Fast(s.yb, &s0.yb, &s1.yb);
 
         return Length(s0, maxError) + Length(s1, maxError);
     }
@@ -2470,34 +2545,22 @@ Mat3f SL::FrameX(const Spline3& spline, float t, Vec3f up)
 
 float SL::LengthEstimate(const Spline3& s, float* error)
 {
-    // Our convex hull is p0, p1, p2, p3, so p0_p3 is our minimum possible length, and p0_p1 + p1_p2 + p2_p3 our maximum.
-    float d03 = sqr(s.xb.x - s.xb.w) + sqr(s.yb.x - s.yb.w) + sqr(s.zb.x - s.zb.w);
-
-    float d01 = sqr(s.xb.x - s.xb.y) + sqr(s.yb.x - s.yb.y) + sqr(s.zb.x - s.zb.y);
-    float d12 = sqr(s.xb.y - s.xb.z) + sqr(s.yb.y - s.yb.z) + sqr(s.zb.y - s.zb.z);
-    float d23 = sqr(s.xb.z - s.xb.w) + sqr(s.yb.z - s.yb.w) + sqr(s.zb.z - s.zb.w);
-
-    float minLength = sqrtf(d03);
-    float maxLength = sqrtf(d01) + sqrtf(d12) + sqrtf(d23);
-
-    minLength *= 0.5f;
-    maxLength *= 0.5f;
-
-    *error = maxLength - minLength;
-    return minLength + maxLength;
+    return LengthEstimateFast(s, error);
 }
 
 float SL::Length(const Spline3& s, float maxError)
 {
     float error;
-    float length = LengthEstimate(s, &error);
+    float length = LengthEstimateFast(s, &error);
 
     if (error > maxError)
     {
         Spline3 s0;
         Spline3 s1;
 
-        Split(s, &s0, &s1);
+        Split1Fast(s.xb, &s0.xb, &s1.xb);
+        Split1Fast(s.yb, &s0.yb, &s1.yb);
+        Split1Fast(s.zb, &s0.zb, &s1.zb);
 
         return Length(s0, maxError) + Length(s1, maxError);
     }
